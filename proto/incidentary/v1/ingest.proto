@@ -1,0 +1,200 @@
+// Copyright 2026 Ahmed Adly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package incidentary.v1;
+
+option go_package = "github.com/incidentary/wire-format/gen/go/incidentary/v1;incidentaryv1";
+option java_package = "com.incidentary.wire.v1";
+
+import "google/protobuf/struct.proto";
+
+// ---------------------------------------------------------------------------
+// Propagation headers (informational — not messages, just constants).
+//
+// SDKs must forward these on every outbound HTTP call between instrumented
+// services:
+//
+//   x-incidentary-trace-id   — UUID v4, groups all events in a trace
+//   x-incidentary-parent-ce  — UUID v4, names the causal parent event
+//
+// ---------------------------------------------------------------------------
+
+// Operation kind at the instrumentation boundary.
+//
+// This is the stable causal contract. The five variants are exhaustive for v1.
+//
+// JSON wire mapping:
+//   CE_KIND_HTTP_IN       → "HTTP_IN"
+//   CE_KIND_HTTP_OUT      → "HTTP_OUT"
+//   CE_KIND_QUEUE_PUBLISH → "QUEUE_PUBLISH"
+//   CE_KIND_QUEUE_CONSUME → "QUEUE_CONSUME"
+//   CE_KIND_INTERNAL      → "INTERNAL"
+enum CeKind {
+  CE_KIND_UNSPECIFIED    = 0;
+  CE_KIND_HTTP_IN        = 1;
+  CE_KIND_HTTP_OUT       = 2;
+  CE_KIND_QUEUE_PUBLISH  = 3;
+  CE_KIND_QUEUE_CONSUME  = 4;
+  CE_KIND_INTERNAL       = 5;
+}
+
+// Refined operation label within a CeKind.
+//
+// Optional on ingest payloads. When absent, the server derives the canonical
+// default from the parent CeKind. Event types must be compatible with their
+// parent kind — a mismatch is rejected.
+//
+// JSON wire mapping uses lowercase snake_case strings:
+//   EVENT_TYPE_HTTP_IN       → "http_in"
+//   EVENT_TYPE_GRPC_IN       → "grpc_in"
+//   EVENT_TYPE_WEBHOOK_IN    → "webhook_in"
+//   EVENT_TYPE_HTTP_OUT      → "http_out"
+//   EVENT_TYPE_GRPC_OUT      → "grpc_out"
+//   EVENT_TYPE_WEBHOOK_OUT   → "webhook_out"
+//   EVENT_TYPE_QUEUE_PUBLISH → "queue_publish"
+//   EVENT_TYPE_QUEUE_CONSUME → "queue_consume"
+//   EVENT_TYPE_JOB_START     → "job_start"
+//   EVENT_TYPE_JOB_END       → "job_end"
+//   EVENT_TYPE_INTERNAL_TASK → "internal_task"
+//   EVENT_TYPE_DB_QUERY      → "db_query"
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED    = 0;
+  EVENT_TYPE_HTTP_IN        = 1;   // kind: HTTP_IN
+  EVENT_TYPE_HTTP_OUT       = 2;   // kind: HTTP_OUT
+  EVENT_TYPE_QUEUE_PUBLISH  = 3;   // kind: QUEUE_PUBLISH
+  EVENT_TYPE_QUEUE_CONSUME  = 4;   // kind: QUEUE_CONSUME
+  EVENT_TYPE_JOB_START      = 5;   // kind: INTERNAL
+  EVENT_TYPE_JOB_END        = 6;   // kind: INTERNAL
+  EVENT_TYPE_WEBHOOK_IN     = 7;   // kind: HTTP_IN
+  EVENT_TYPE_WEBHOOK_OUT    = 8;   // kind: HTTP_OUT
+  EVENT_TYPE_INTERNAL_TASK  = 9;   // kind: INTERNAL
+  EVENT_TYPE_DB_QUERY       = 10;  // kind: INTERNAL
+  EVENT_TYPE_GRPC_IN        = 11;  // kind: HTTP_IN
+  EVENT_TYPE_GRPC_OUT       = 12;  // kind: HTTP_OUT
+}
+
+// Classification of an event's role in the causal graph.
+//
+// JSON wire mapping:
+//   EVENT_CLASS_CAUSAL  → "causal"
+//   EVENT_CLASS_CONTEXT → "context"
+enum EventClass {
+  EVENT_CLASS_UNSPECIFIED = 0;
+  EVENT_CLASS_CAUSAL      = 1;
+  EVENT_CLASS_CONTEXT     = 2;
+}
+
+// Capture fidelity mode.
+//
+// JSON wire mapping:
+//   CAPTURE_MODE_SKELETON → "SKELETON"
+//   CAPTURE_MODE_FULL     → "FULL"
+enum CaptureMode {
+  CAPTURE_MODE_UNSPECIFIED = 0;
+  CAPTURE_MODE_SKELETON    = 1;
+  CAPTURE_MODE_FULL        = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Ingest messages
+// ---------------------------------------------------------------------------
+
+// Batch ingest payload — the top-level message sent to:
+//   POST /api/v1/ingest/batch
+//   Content-Type: application/json
+//   Authorization: Bearer <api_key>
+//   X-Incidentary-SDK-Version: <semver>
+message IngestBatch {
+  // Always "1" for wire format v1.
+  string schema_version = 1;
+
+  // Workspace identifier.
+  string workspace_id = 2;
+
+  // Service name for all events in this batch.
+  string service_id = 3;
+
+  // Environment label (e.g., "production", "staging").
+  string environment = 4;
+
+  // Unix nanosecond timestamp when this batch was assembled.
+  int64 flushed_at = 5;
+
+  // Capture fidelity: SKELETON (normal) or FULL (elevated).
+  CaptureMode capture_mode = 6;
+
+  // The causal events in this batch.
+  repeated CausalEvent events = 7;
+}
+
+// A single causal event in a batch.
+//
+// This is the minimal unit of capture. Every field traces directly to the
+// canonical specification in spec/wire-format-v1.md.
+message CausalEvent {
+  // Unique identifier for this event (UUID v4). Used for deduplication.
+  string ce_id = 1;
+
+  // Trace this event belongs to (UUID v4). All events in a distributed
+  // request chain share this value.
+  string trace_id = 2;
+
+  // The event that caused this one (UUID v4). Null/absent for trace roots.
+  // This is the ONLY source of causal edges — no server-side inference.
+  optional string parent_ce_id = 3;
+
+  // Which service produced this event.
+  string service_id = 4;
+
+  // When the event occurred, in Unix nanoseconds.
+  int64 wall_ts_ns = 5;
+
+  // Operation kind at the instrumentation boundary.
+  CeKind kind = 6;
+
+  // Refined operation label. Optional; derived from kind if absent.
+  EventType event_type = 7;
+
+  // Event classification. Optional; derived server-side from vocabulary rules.
+  EventClass event_class = 8;
+
+  // HTTP status code or equivalent (200 = success, 5xx = server error).
+  int32 status = 9;
+
+  // How long the operation took, in nanoseconds.
+  int64 duration_ns = 10;
+
+  // Semver string of the SDK that produced this event.
+  string sdk_version = 11;
+
+  // Optional metadata specific to the operation type (e.g., route_template).
+  // Persisted as opaque JSON. Represented as google.protobuf.Struct for
+  // protobuf compatibility; on the JSON wire, this is a plain JSON object.
+  google.protobuf.Struct event_attrs = 12;
+}
+
+// ---------------------------------------------------------------------------
+// Version negotiation
+// ---------------------------------------------------------------------------
+
+// Error response when an SDK version is below the minimum supported.
+// Returned as HTTP 426 Upgrade Required.
+message VersionError {
+  string code = 1;            // "SDK_VERSION_TOO_OLD"
+  string message = 2;         // Human-readable message
+  string minimum_version = 3; // Minimum supported SDK version (semver)
+  string current_version = 4; // Version the SDK reported
+}
