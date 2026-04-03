@@ -44,8 +44,23 @@ The `X-Incidentary-SDK-Version` header is required from v1 onwards.
 | `flushed_at`     | int64  | Yes      | Unix nanosecond timestamp when this batch was assembled.     |
 | `capture_mode`   | string | Yes      | `"SKELETON"` or `"FULL"`. See section 5.                    |
 | `events`         | array  | Yes      | Array of causal events. See section 3.                       |
+| `deploy_id`      | string | No       | Deployment identifier (e.g., container image tag, release version). |
+| `git_sha`        | string | No       | Git commit SHA of the currently deployed code.               |
+| `sdk_telemetry`  | object | No       | SDK diagnostic metrics. See section 2.3.                     |
 
-### 2.2 Example batch
+### 2.2 SDK telemetry
+
+When present, `sdk_telemetry` provides observability into SDK health. All fields are optional.
+
+| Field              | Type   | Purpose                                            |
+| ------------------ | ------ | -------------------------------------------------- |
+| `sdk_version`      | string | SDK version that produced this batch               |
+| `sdk_language`     | string | SDK language identifier (`"nodejs"`, `"go"`, `"python"`) |
+| `queue_depth`      | int64  | Events in flush queue at time of batch assembly    |
+| `dropped_ce_count` | int64  | Events dropped since last successful flush         |
+| `flush_latency_ms` | int64  | Time to assemble and serialize this batch (ms)     |
+
+### 2.3 Example batch
 
 ```json
 {
@@ -107,7 +122,26 @@ Each event in the `events` array has the following fields:
 | `status`       | int32          | Yes      | HTTP status code or equivalent. `200` for success, `5xx` for server errors. |
 | `duration_ns`  | int64          | Yes      | How long the operation took, in nanoseconds.                           |
 | `sdk_version`  | string         | Yes      | Semver string of the SDK that produced this event.                     |
-| `event_attrs`  | object or null | No       | Optional metadata specific to the operation type. Persisted as opaque JSON. |
+| `event_attrs`  | object or null | No       | Optional metadata specific to the operation type. Persisted as opaque JSON. See section 3.1. |
+| `detail`       | object or null | No       | Operation-specific metadata captured in `FULL` mode only. See section 5.1. |
+| `captured_before_alert` | bool  | No       | Whether this event was in the ring buffer before an alert was raised. SDK diagnostic field. |
+| `ring_buffer_seq` | int64      | No       | Ordering sequence from the SDK ring buffer. SDK diagnostic field. |
+
+> **`parent_ce_id` encoding:** A missing `parent_ce_id` field is equivalent to `"parent_ce_id": null`. Both indicate a trace root. SDKs may encode either form; the server treats them identically.
+
+> **`wall_ts_ns` range:** The server rejects events with `wall_ts_ns` ≤ 0 but does not enforce a time range beyond that. Clocks may drift between services; the server stores the SDK-provided value as-is and does not apply clock correction.
+
+### 3.1 `event_attrs` constraints
+
+SDKs should enforce these limits client-side. Values exceeding these constraints are silently dropped or truncated server-side.
+
+| Constraint           | Limit                                     |
+| -------------------- | ----------------------------------------- |
+| Maximum keys         | 32                                        |
+| Value types          | String, number, boolean only              |
+| String value length  | Truncated to 1,024 characters             |
+| Nested objects       | Dropped (top-level keys only)             |
+| Arrays               | Dropped                                   |
 
 ---
 
@@ -166,6 +200,44 @@ The vocabulary is **additive**: new event types may be added in future versions.
 
 The SDK manages capture mode automatically based on observed anomaly signals.
 
+### 5.1 Detail metadata (`detail`)
+
+When `capture_mode` is `FULL`, SDKs may attach a `detail` object to each event with richer operational context. This field is omitted in `SKELETON` mode.
+
+| Field                        | Type               | Purpose                                                    |
+| ---------------------------- | ------------------ | ---------------------------------------------------------- |
+| `method`                     | string             | HTTP method (`GET`, `POST`, etc.)                          |
+| `route_key`                  | string             | Resolved route key for downstream edge matching            |
+| `route_template`             | string             | URL route template (e.g., `/orders/:id/checkout`)          |
+| `request_bytes`              | int64              | Request body size in bytes                                 |
+| `response_bytes`             | int64              | Response body size in bytes                                |
+| `request_headers`            | map\<string,string\> | Allowlisted request headers (filtered by SDK config)     |
+| `response_headers`           | map\<string,string\> | Allowlisted response headers (filtered by SDK config)    |
+| `retry`                      | object             | Retry detection metadata. See below.                       |
+| `downstream`                 | object             | Downstream service identity. See below.                    |
+| `local_error_classification` | string             | `"none"`, `"timeout"`, or `"cancelled"`                    |
+| `payload_snippet`            | string             | Truncated/redacted payload excerpt (if enabled in config)  |
+
+**`retry` object:**
+
+| Field               | Type         | Purpose                                      |
+| -------------------- | ------------ | -------------------------------------------- |
+| `explicit_observed` | bool or null | Whether an explicit retry was detected        |
+| `key_quality`       | string       | Retry key quality: `"explicit"`, `"route_template"`, `"logical_edge"`, `"normalized_url"`, or `"unknown"` |
+| `edge_key`          | string       | Hashed key for retry grouping                 |
+| `operation_key`     | string       | Operation identifier for retry correlation    |
+
+**`downstream` object:**
+
+| Field            | Type   | Purpose                                                   |
+| ---------------- | ------ | --------------------------------------------------------- |
+| `edge_key`       | string | Raw target hostname (e.g., `payments.internal`)           |
+| `service`        | string | Resolved service name (if known)                          |
+| `operation_name` | string | Operation name on the downstream service                  |
+| `key_quality`    | string | Quality of the edge key resolution (same values as retry) |
+
+> **Privacy note:** When detail capture is enabled, internal DNS hostnames and allowlisted headers are transmitted to the Incidentary backend. Operators should configure header allowlists appropriately.
+
 ---
 
 ## 6. Causal truth rule
@@ -210,3 +282,87 @@ If a breaking change becomes unavoidable:
 2. Maintain both endpoints in parallel for the deprecation period (minimum 6 months).
 3. Announce deprecation. Version-gate old SDKs via HTTP 426.
 4. Track customer upgrade progress before sunsetting v1.
+
+---
+
+## 9. Status semantics
+
+The `status` field uses HTTP status codes for HTTP operations. For non-HTTP operations, use these conventions:
+
+| Operation kind    | Success | Failure | Unknown / N/A |
+| ----------------- | ------- | ------- | -------------- |
+| `HTTP_IN`         | Actual HTTP response status code             |
+| `HTTP_OUT`        | Actual HTTP response status code             |
+| `QUEUE_PUBLISH`   | `200`   | `500`   | `0`            |
+| `QUEUE_CONSUME`   | `200`   | `500`   | `0`            |
+| `INTERNAL`        | `200`   | `500`   | `0`            |
+
+`0` indicates the operation completed but has no meaningful status code (e.g., a fire-and-forget queue publish where delivery confirmation is unavailable). SDKs should default to `200` for successful operations and `500` for failed ones when no native status code exists.
+
+---
+
+## 10. Deduplication
+
+The `ce_id` field uniquely identifies each event:
+
+- **Uniqueness:** SDKs must use UUID v4 to generate `ce_id` values, ensuring global uniqueness.
+- **Retry semantics:** When retrying a failed batch, SDKs should resend the same events with the same `ce_id` values. This allows the server to detect and discard duplicates.
+- **Scope:** Deduplication is best-effort, scoped to the workspace.
+- **Guidance:** SDKs should not rely on server-side dedup as a primary correctness mechanism. Generate unique `ce_id` values and retry the full batch on transient failure.
+
+---
+
+## 11. Limits
+
+The server enforces these constraints per workspace plan:
+
+| Constraint                | Enforcement                             |
+| ------------------------- | --------------------------------------- |
+| Services per workspace    | Plan-dependent. Excess rejected (HTTP 403). |
+| Causal events per month   | Plan-dependent quota. Excess rejected (HTTP 429). |
+| `service_id` length       | 256 characters max. Events exceeding this are dropped. |
+| `environment` length      | 128 characters max. Events exceeding this are dropped. |
+| `event_attrs` size        | 32 keys max, values truncated per section 3.1. |
+
+The server does not currently enforce a hard batch size or payload size limit. SDKs should use reasonable defaults (e.g., flush at 500-1,000 events or 1 MiB payload) to avoid excessive memory use and network timeouts.
+
+---
+
+## 12. Ingest response
+
+### 12.1 Success response (HTTP 200)
+
+```json
+{
+  "accepted": 42,
+  "dropped": 3
+}
+```
+
+| Field      | Type | Purpose                                             |
+| ---------- | ---- | --------------------------------------------------- |
+| `accepted` | int  | Number of events successfully ingested              |
+| `dropped`  | int  | Number of events rejected due to validation errors  |
+
+Events are dropped individually — a batch with some invalid events still ingests the valid ones.
+
+### 12.2 Usage warning headers
+
+When a workspace approaches its causal event quota, the server includes advisory headers:
+
+| Header              | Values                      | Purpose                              |
+| ------------------- | --------------------------- | ------------------------------------ |
+| `X-Usage-Warning`   | `"warning"` or `"critical"` | Quota utilization severity           |
+| `X-Usage-CE-Ratio`  | Decimal (e.g., `"0.85"`)    | Current usage as fraction of plan limit |
+
+SDKs should log these warnings but must not stop sending events based on them.
+
+### 12.3 Error responses
+
+| Status | Meaning                         | When                                                              |
+| ------ | ------------------------------- | ----------------------------------------------------------------- |
+| 401    | Unauthorized                    | Invalid or missing API key                                        |
+| 403    | Forbidden                       | Service count exceeds plan limit                                  |
+| 422    | Unprocessable Entity            | Invalid `schema_version`, workspace ID mismatch, or malformed payload |
+| 426    | Upgrade Required                | SDK version below minimum. See section 7.                         |
+| 429    | Too Many Requests               | Monthly causal event quota exceeded or rate limited               |

@@ -108,6 +108,85 @@ enum CaptureMode {
   CAPTURE_MODE_FULL        = 2;
 }
 
+// Retry key quality — how confidently the SDK matched a retry.
+//
+// JSON wire mapping uses lowercase snake_case strings:
+//   RETRY_KEY_QUALITY_EXPLICIT       → "explicit"
+//   RETRY_KEY_QUALITY_ROUTE_TEMPLATE → "route_template"
+//   RETRY_KEY_QUALITY_LOGICAL_EDGE   → "logical_edge"
+//   RETRY_KEY_QUALITY_NORMALIZED_URL → "normalized_url"
+//   RETRY_KEY_QUALITY_UNKNOWN        → "unknown"
+enum RetryKeyQuality {
+  RETRY_KEY_QUALITY_UNSPECIFIED    = 0;
+  RETRY_KEY_QUALITY_EXPLICIT       = 1;
+  RETRY_KEY_QUALITY_ROUTE_TEMPLATE = 2;
+  RETRY_KEY_QUALITY_LOGICAL_EDGE   = 3;
+  RETRY_KEY_QUALITY_NORMALIZED_URL = 4;
+  RETRY_KEY_QUALITY_UNKNOWN        = 5;
+}
+
+// Local error classification for an operation.
+//
+// JSON wire mapping:
+//   LOCAL_ERROR_NONE      → "none"
+//   LOCAL_ERROR_TIMEOUT   → "timeout"
+//   LOCAL_ERROR_CANCELLED → "cancelled"
+enum LocalErrorClassification {
+  LOCAL_ERROR_UNSPECIFIED = 0;
+  LOCAL_ERROR_NONE        = 1;
+  LOCAL_ERROR_TIMEOUT     = 2;
+  LOCAL_ERROR_CANCELLED   = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Detail metadata (FULL capture mode only)
+// ---------------------------------------------------------------------------
+
+// Retry detection metadata attached to outbound events.
+message RetryDetail {
+  optional bool explicit_observed = 1;
+  RetryKeyQuality key_quality = 2;
+  string edge_key = 3;
+  string operation_key = 4;
+}
+
+// Downstream service identity for outbound events.
+//
+// Privacy note: edge_key contains the raw target hostname (e.g.,
+// "payments.internal"). This value is transmitted to the Incidentary
+// backend when detail capture is enabled.
+message DownstreamDetail {
+  string edge_key = 1;
+  string service = 2;
+  string operation_name = 3;
+  RetryKeyQuality key_quality = 4;
+}
+
+// Richer operational context attached in FULL capture mode.
+// Omitted entirely in SKELETON mode.
+message CeDetail {
+  string method = 1;                             // HTTP method (GET, POST, etc.)
+  string route_key = 2;                          // Resolved route key
+  string route_template = 3;                     // URL route template
+  int64 request_bytes = 4;                       // Request body size
+  int64 response_bytes = 5;                      // Response body size
+  map<string, string> request_headers = 6;       // Allowlisted request headers
+  map<string, string> response_headers = 7;      // Allowlisted response headers
+  RetryDetail retry = 8;                         // Retry detection metadata
+  DownstreamDetail downstream = 9;               // Downstream service identity
+  LocalErrorClassification local_error_classification = 10;
+  string payload_snippet = 11;                   // Truncated/redacted excerpt
+}
+
+// SDK diagnostic metrics included in the batch envelope.
+message SdkTelemetry {
+  string sdk_version = 1;       // SDK version that produced this batch
+  string sdk_language = 2;      // "nodejs", "go", "python"
+  int64 queue_depth = 3;        // Events in flush queue at batch assembly
+  int64 dropped_ce_count = 4;   // Events dropped since last successful flush
+  int64 flush_latency_ms = 5;   // Batch assembly + serialization time (ms)
+}
+
 // ---------------------------------------------------------------------------
 // Ingest messages
 // ---------------------------------------------------------------------------
@@ -138,6 +217,15 @@ message IngestBatch {
 
   // The causal events in this batch.
   repeated CausalEvent events = 7;
+
+  // Deployment identifier (e.g., container image tag, release version).
+  string deploy_id = 8;
+
+  // Git commit SHA of the currently deployed code.
+  string git_sha = 9;
+
+  // SDK diagnostic metrics.
+  SdkTelemetry sdk_telemetry = 10;
 }
 
 // A single causal event in a batch.
@@ -183,7 +271,32 @@ message CausalEvent {
   // Optional metadata specific to the operation type (e.g., route_template).
   // Persisted as opaque JSON. Represented as google.protobuf.Struct for
   // protobuf compatibility; on the JSON wire, this is a plain JSON object.
+  // Constraints: max 32 keys, primitive values only (string/number/boolean),
+  // strings truncated to 1024 chars, nested objects and arrays dropped.
   google.protobuf.Struct event_attrs = 12;
+
+  // Operation-specific metadata captured in FULL mode only.
+  // Omitted in SKELETON mode.
+  CeDetail detail = 13;
+
+  // Whether this event was in the ring buffer before an alert was raised.
+  // SDK diagnostic field.
+  optional bool captured_before_alert = 14;
+
+  // Ordering sequence from the SDK ring buffer. SDK diagnostic field.
+  optional int64 ring_buffer_seq = 15;
+}
+
+// ---------------------------------------------------------------------------
+// Ingest response
+// ---------------------------------------------------------------------------
+
+// Success response from the ingest endpoint (HTTP 200).
+message IngestResponse {
+  // Number of events successfully ingested.
+  uint32 accepted = 1;
+  // Number of events rejected due to validation errors.
+  uint32 dropped = 2;
 }
 
 // ---------------------------------------------------------------------------
