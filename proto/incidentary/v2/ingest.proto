@@ -1,0 +1,661 @@
+// Copyright 2026 Ahmed Adly
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package incidentary.v2;
+
+option go_package = "github.com/incidentary/wire-format/gen/go/incidentary/v2;incidentaryv2";
+option java_package = "com.incidentary.wire.v2";
+
+import "google/protobuf/struct.proto";
+
+// ---------------------------------------------------------------------------
+// Propagation headers (informational — not messages, just constants).
+//
+// SDKs must forward these on every outbound HTTP call between instrumented
+// services:
+//
+//   x-incidentary-trace-id   — UUID v4, groups all events in a trace
+//   x-incidentary-parent-ce  — UUID v4, names the causal parent event
+//
+// W3C Trace Context headers are also accepted for OTel interop:
+//
+//   traceparent   — W3C Trace Context v1 (accepted, correlated, not authoritative)
+//   tracestate    — W3C Trace Context v1 (accepted, stored alongside traceparent)
+//
+// x-incidentary-trace-id remains the authoritative trace identity field.
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Kind taxonomy.
+//
+// `kind` is the stable causal contract at the instrumentation boundary. It
+// identifies the structural category of what happened. Kinds are organized
+// into five domains: Application, Infrastructure, Deployment, Incident, Custom.
+//
+// The domain is an internal server classification — it is not a wire format
+// field. All domain routing, table selection, and validation rules are driven
+// by the kind value alone.
+//
+// JSON wire mapping: enum name without the "CE_KIND_" prefix.
+//   CE_KIND_HTTP_SERVER → "HTTP_SERVER"
+//   CE_KIND_K8S_POD_CRASH → "K8S_POD_CRASH"
+//   etc.
+//
+// Blunder 4 fix: WEBHOOK_SERVER / WEBHOOK_CLIENT are not kinds. Webhooks use
+//   HTTP_SERVER / HTTP_CLIENT with event_type "webhook_in" / "webhook_out".
+// ---------------------------------------------------------------------------
+enum CeKind {
+  CE_KIND_UNSPECIFIED = 0;
+
+  // ── Application domain ────────────────────────────────────────────────────
+  // Application-domain events participate in the causal graph. They require
+  // trace_id, status_code, and duration_ns.
+
+  CE_KIND_HTTP_SERVER    = 1;   // Inbound HTTP/HTTPS request. Replaces v1 HTTP_IN.
+  CE_KIND_HTTP_CLIENT    = 2;   // Outbound HTTP/HTTPS request. Replaces v1 HTTP_OUT.
+  CE_KIND_DB_QUERY       = 3;   // Database query (SQL, NoSQL, key-value). Replaces v1 INTERNAL (forced).
+  CE_KIND_DB_CONNECT     = 4;   // Database connection acquisition (pooling, reconnect).
+  CE_KIND_QUEUE_PUBLISH  = 5;   // Message published to a queue, topic, or stream. Replaces v1 QUEUE_PUBLISH.
+  CE_KIND_QUEUE_CONSUME  = 6;   // Message consumed from a queue, topic, or stream. Replaces v1 QUEUE_CONSUME.
+  CE_KIND_RPC_SERVER     = 7;   // Inbound gRPC, Thrift, or custom RPC call. Replaces v1 HTTP_IN (forced).
+  CE_KIND_RPC_CLIENT     = 8;   // Outbound gRPC, Thrift, or custom RPC call. Replaces v1 HTTP_OUT (forced).
+  CE_KIND_JOB            = 9;   // Background job or scheduled task execution. Replaces v1 INTERNAL (event_type alias).
+  CE_KIND_INTERNAL       = 10;  // Internal operation with no external dependency. Replaces v1 INTERNAL.
+
+  // ── Infrastructure domain — Kubernetes ───────────────────────────────────
+  // Infrastructure-domain events do not participate in the causal graph.
+  // trace_id is absent. Associated with causal graphs by time-window and
+  // service_id correlation.
+
+  CE_KIND_K8S_POD_CRASH      = 20;  // Container crash / exponential back-off / failed start
+  CE_KIND_K8S_OOM_KILL        = 21;  // Container killed by Linux OOM killer (exit code 137)
+  CE_KIND_K8S_EVICTION        = 22;  // Pod evicted due to node resource pressure
+  CE_KIND_K8S_NODE_PRESSURE   = 23;  // Node-level memory, disk, or PID pressure detected
+  CE_KIND_K8S_DEPLOY_ROLLOUT  = 24;  // Deployment rolling update event
+  CE_KIND_K8S_HPA_SCALE       = 25;  // HorizontalPodAutoscaler scale event
+  CE_KIND_K8S_SCHEDULE_FAIL   = 26;  // Pod could not be scheduled (FailedScheduling)
+  CE_KIND_K8S_IMAGE_PULL_FAIL = 27;  // Container image pull failed
+  CE_KIND_K8S_POD_STARTED     = 28;  // Container started successfully
+  CE_KIND_K8S_POD_TERMINATED  = 29;  // Container terminated (graceful shutdown)
+
+  // ── Infrastructure domain — Cloud providers ───────────────────────────────
+
+  CE_KIND_CLOUD_INSTANCE_CHANGE = 30;  // VM / compute instance state change (start, stop, terminate)
+  CE_KIND_CLOUD_TASK_CHANGE     = 31;  // Container task / serverless function state change
+  CE_KIND_CLOUD_DB_EVENT        = 32;  // Managed database event (failover, restart, maintenance)
+  CE_KIND_CLOUD_FUNCTION_ERROR  = 33;  // Serverless function invocation failure / retry exhaustion
+  CE_KIND_CLOUD_STORAGE_EVENT   = 34;  // Object storage event (upload, delete) relevant to an incident
+
+  // ── Deployment domain ─────────────────────────────────────────────────────
+  // Deployment-domain events describe software delivery. Do not participate
+  // in the causal graph. Correlated with incident timelines by service_id,
+  // deployment.environment, and occurred_at.
+
+  CE_KIND_DEPLOY_STARTED     = 40;  // Deployment pipeline started
+  CE_KIND_DEPLOY_SUCCEEDED   = 41;  // Deployment completed successfully
+  CE_KIND_DEPLOY_FAILED      = 42;  // Deployment failed
+  CE_KIND_DEPLOY_CANCELLED   = 43;  // Deployment was cancelled
+  CE_KIND_DEPLOY_ROLLED_BACK = 44;  // Deployment was rolled back to a previous version
+
+  // ── Incident domain ───────────────────────────────────────────────────────
+  // Incident-domain events describe the lifecycle of an incident in an
+  // external incident management system.
+
+  CE_KIND_INCIDENT_TRIGGERED    = 50;  // Incident created / alert fired
+  CE_KIND_INCIDENT_ACKNOWLEDGED = 51;  // Incident acknowledged by a responder
+  CE_KIND_INCIDENT_RESOLVED     = 52;  // Incident resolved
+  CE_KIND_INCIDENT_ESCALATED    = 53;  // Incident escalated to a different team or severity
+  CE_KIND_INCIDENT_ANNOTATED    = 54;  // Note or annotation added to the incident
+
+  // ── Custom / extension ────────────────────────────────────────────────────
+  // When kind is CUSTOM, the `type` field on the event is required and must
+  // follow reverse-DNS notation: "com.mycompany.feature_flag.toggled".
+  // By default, CUSTOM events are rejected with UNKNOWN_KIND unless the
+  // workspace has enabled custom event routing.
+
+  CE_KIND_CUSTOM = 99;
+}
+
+// ---------------------------------------------------------------------------
+// Event type vocabulary.
+//
+// `event_type` is an optional semantic label within a kind. When absent, the
+// server derives the canonical default from `kind`. `event_type` must be
+// compatible with its parent kind — a mismatch is a SCHEMA_VIOLATION.
+//
+// JSON wire mapping: lowercase snake_case string (no prefix).
+//   EVENT_TYPE_HTTP_SERVER → "http_server"
+//   EVENT_TYPE_WEBHOOK_IN  → "webhook_in"
+//   etc.
+// ---------------------------------------------------------------------------
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+
+  // Application — HTTP
+  EVENT_TYPE_HTTP_SERVER = 1;   // kind: HTTP_SERVER (default)
+  EVENT_TYPE_HTTP_CLIENT = 2;   // kind: HTTP_CLIENT (default)
+  EVENT_TYPE_WEBHOOK_IN  = 3;   // kind: HTTP_SERVER (blunder 4: webhook is event_type, not kind)
+  EVENT_TYPE_WEBHOOK_OUT = 4;   // kind: HTTP_CLIENT
+
+  // Application — RPC
+  EVENT_TYPE_GRPC_SERVER   = 5;  // kind: RPC_SERVER
+  EVENT_TYPE_GRPC_CLIENT   = 6;  // kind: RPC_CLIENT
+  EVENT_TYPE_THRIFT_SERVER = 7;  // kind: RPC_SERVER
+  EVENT_TYPE_THRIFT_CLIENT = 8;  // kind: RPC_CLIENT
+
+  // Application — Queue / Stream
+  EVENT_TYPE_QUEUE_PUBLISH  = 9;   // kind: QUEUE_PUBLISH (default)
+  EVENT_TYPE_QUEUE_CONSUME  = 10;  // kind: QUEUE_CONSUME (default)
+  EVENT_TYPE_STREAM_PUBLISH = 11;  // kind: QUEUE_PUBLISH (Kafka, Kinesis)
+  EVENT_TYPE_STREAM_CONSUME = 12;  // kind: QUEUE_CONSUME
+
+  // Application — Database
+  EVENT_TYPE_DB_QUERY       = 13;  // kind: DB_QUERY (default)
+  EVENT_TYPE_DB_TRANSACTION = 14;  // kind: DB_QUERY (BEGIN/COMMIT/ROLLBACK)
+  EVENT_TYPE_DB_CONNECT     = 15;  // kind: DB_CONNECT (default)
+
+  // Application — Jobs / Internal
+  EVENT_TYPE_JOB_START      = 16;  // kind: JOB
+  EVENT_TYPE_JOB_END        = 17;  // kind: JOB (default)
+  EVENT_TYPE_INTERNAL_TASK  = 18;  // kind: INTERNAL (default)
+  EVENT_TYPE_CACHE_GET      = 19;  // kind: INTERNAL
+  EVENT_TYPE_CACHE_SET      = 20;  // kind: INTERNAL
+}
+
+// ---------------------------------------------------------------------------
+// Severity levels.
+//
+// For HTTP operations, severity is derived from status_code when absent:
+//   status_code >= 500 → error
+//   status_code >= 400 → warning
+//   status_code < 400  → info
+//
+// For non-HTTP operations, SDKs should set severity explicitly.
+//
+// JSON wire mapping: lowercase string.
+//   SEVERITY_INFO → "info"
+// ---------------------------------------------------------------------------
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_TRACE       = 1;  // Finest-grained diagnostic information
+  SEVERITY_DEBUG       = 2;  // Diagnostic information for development
+  SEVERITY_INFO        = 3;  // Normal operation, informational (HTTP 2xx equivalent)
+  SEVERITY_WARNING     = 4;  // Degraded but operational (HTTP 4xx equivalent)
+  SEVERITY_ERROR       = 5;  // Operation failed (HTTP 5xx equivalent)
+  SEVERITY_FATAL       = 6;  // Unrecoverable failure
+}
+
+// ---------------------------------------------------------------------------
+// Capture mode.
+//
+// Blunder 1 fix: `capture_mode` is a DATA FIDELITY DECLARATION, not a storage
+// directive. It describes what the SDK captured at instrumentation time.
+//
+// - SKELETON: Normal steady-state. Timing, status codes, causal structure.
+//   `detail` is absent. Request/response bodies are not captured.
+//
+// - FULL: Pre-arm or active incident mode. Complete operational context.
+//   `detail` is present. Full HTTP semantics, DB query text, queue message IDs.
+//
+// The server determines storage and retention independently through the
+// pre-arm state machine. capture_mode tells the server what fidelity to
+// expect in the payload — it is not an instruction to the server.
+//
+// JSON wire mapping:
+//   CAPTURE_MODE_SKELETON → "SKELETON"
+//   CAPTURE_MODE_FULL     → "FULL"
+// ---------------------------------------------------------------------------
+enum CaptureMode {
+  CAPTURE_MODE_UNSPECIFIED = 0;
+  CAPTURE_MODE_SKELETON    = 1;
+  CAPTURE_MODE_FULL        = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Agent type.
+//
+// The server validates that the event kinds in the batch are consistent with
+// the declared agent type. A sdk agent sending K8S_POD_CRASH events is
+// rejected with AGENT_TYPE_MISMATCH.
+//
+// Compatibility matrix:
+//   sdk              → Application, Custom
+//   k8s_operator     → Infrastructure, Deployment, Custom
+//   cloud_webhook    → Infrastructure, Custom
+//   cicd_webhook     → Deployment, Custom
+//   incident_webhook → Incident, Custom
+//   otlp_bridge      → Application, Infrastructure, Custom
+//
+// JSON wire mapping: lowercase snake_case string.
+//   AGENT_TYPE_SDK → "sdk"
+// ---------------------------------------------------------------------------
+enum AgentType {
+  AGENT_TYPE_UNSPECIFIED        = 0;
+  AGENT_TYPE_SDK                = 1;  // Incidentary SDK deployed in an instrumented service
+  AGENT_TYPE_K8S_OPERATOR       = 2;  // Incidentary Kubernetes operator watching a cluster
+  AGENT_TYPE_CLOUD_WEBHOOK      = 3;  // Adapter receiving cloud provider webhooks (AWS EventBridge, GCP Eventarc, Azure Event Grid)
+  AGENT_TYPE_CICD_WEBHOOK       = 4;  // Adapter receiving CI/CD webhooks (GitHub Actions, ArgoCD, GitLab CI, CircleCI, Flux)
+  AGENT_TYPE_INCIDENT_WEBHOOK   = 5;  // Adapter receiving incident management webhooks (PagerDuty, Opsgenie)
+  AGENT_TYPE_OTLP_BRIDGE        = 6;  // OpenTelemetry Collector exporter bridging OTLP spans to v2
+}
+
+// ---------------------------------------------------------------------------
+// Drop reason vocabulary.
+//
+// Closed enum for `IngestResponse.drop_reasons` map keys.
+// SDKs must not branch on these values for correctness-critical behavior.
+// treat them as diagnostic information only.
+//
+// JSON wire mapping: uppercase snake_case string (as-is).
+//   DROP_REASON_INVALID_TIMESTAMP → "INVALID_TIMESTAMP"
+// ---------------------------------------------------------------------------
+enum DropReason {
+  DROP_REASON_UNSPECIFIED        = 0;
+  DROP_REASON_INVALID_TIMESTAMP  = 1;  // occurred_at <= 0 or not valid int64
+  DROP_REASON_SCHEMA_VIOLATION   = 2;  // Required field missing, wrong type, or constraint violated
+  DROP_REASON_UNKNOWN_KIND       = 3;  // kind not in accepted vocabulary, or CUSTOM with absent type
+  DROP_REASON_DUPLICATE_EVENT    = 4;  // Event id already accepted within dedup window
+  DROP_REASON_AGENT_TYPE_MISMATCH = 5; // Event kind not valid for the sending agent type
+  DROP_REASON_RATE_LIMITED       = 6;  // Workspace rate limit exceeded
+  DROP_REASON_CAPACITY_LIMIT     = 7;  // Monthly event quota exhausted
+  DROP_REASON_WORKSPACE_SUSPENDED = 8; // Workspace not authorized to ingest
+}
+
+// ---------------------------------------------------------------------------
+// Retry key quality.
+//
+// How confidently the SDK matched a retry.
+//
+// JSON wire mapping: lowercase snake_case string.
+//   RETRY_KEY_QUALITY_EXPLICIT → "explicit"
+// ---------------------------------------------------------------------------
+enum RetryKeyQuality {
+  RETRY_KEY_QUALITY_UNSPECIFIED    = 0;
+  RETRY_KEY_QUALITY_EXPLICIT       = 1;  // SDK found an explicit retry header / flag
+  RETRY_KEY_QUALITY_ROUTE_TEMPLATE = 2;  // Matched via route template
+  RETRY_KEY_QUALITY_LOGICAL_EDGE   = 3;  // Matched via logical edge key
+  RETRY_KEY_QUALITY_NORMALIZED_URL = 4;  // Matched via normalized URL
+  RETRY_KEY_QUALITY_UNKNOWN        = 5;  // No reliable match
+}
+
+// ---------------------------------------------------------------------------
+// Local error classification.
+//
+// JSON wire mapping: lowercase snake_case string.
+//   LOCAL_ERROR_NONE → "none"
+// ---------------------------------------------------------------------------
+enum LocalErrorClassification {
+  LOCAL_ERROR_UNSPECIFIED = 0;
+  LOCAL_ERROR_NONE        = 1;
+  LOCAL_ERROR_TIMEOUT     = 2;
+  LOCAL_ERROR_CANCELLED   = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Agent telemetry (optional self-diagnostics).
+//
+// Carried in the batch agent block. When present, all fields are optional.
+// ---------------------------------------------------------------------------
+message AgentTelemetry {
+  int64 queue_depth       = 1;  // Events in the flush queue at batch assembly time
+  int64 dropped_ce_count  = 2;  // Events dropped since the last successful flush
+  int64 flush_latency_ms  = 3;  // Time to assemble and serialize this batch (ms)
+  int64 ring_buffer_size  = 4;  // Current ring buffer capacity in number of events
+}
+
+// ---------------------------------------------------------------------------
+// Agent block — identifies who is sending this batch.
+//
+// `workspace_id` must match the authenticated token's workspace. The server
+// returns HTTP 422 on mismatch.
+//
+// For SDK agents, `language` identifies the SDK runtime:
+//   "nodejs", "go", "python", "dotnet", "java", "ruby"
+// ---------------------------------------------------------------------------
+message Agent {
+  AgentType     type         = 1;  // Agent type. Required.
+  string        version      = 2;  // Semver of the agent. Used for version gating.
+  string        language     = 3;  // SDK language (sdk agents only). Optional.
+  string        workspace_id = 4;  // Must match the authenticated token's workspace.
+  AgentTelemetry telemetry   = 5;  // Optional agent self-diagnostics.
+}
+
+// ---------------------------------------------------------------------------
+// Resource block — source context, constant for the entire batch.
+//
+// Fields use OpenTelemetry semantic convention dot-notation keys stored as a
+// flat string map. On the JSON wire this is a plain JSON object:
+//
+//   "resource": {
+//     "service.name":           "payment-service",
+//     "k8s.cluster.name":       "prod-cluster-ams3",
+//     "cloud.provider":         "aws",
+//     ...
+//   }
+//
+// Standard resource keys by domain:
+//
+//   Service identity (sdk agents — required/recommended):
+//     service.name               — Service name
+//     service.version            — Service version / deploy_id
+//     service.namespace          — Logical service namespace
+//     service.git_sha            — Git commit SHA
+//     deployment.environment     — "production", "staging", etc.
+//
+//   Host:
+//     host.name                  — Hostname / EC2 private DNS name
+//
+//   Kubernetes (k8s_operator — cluster.name required):
+//     k8s.cluster.name           — Cluster name
+//     k8s.namespace.name         — Kubernetes namespace
+//     k8s.pod.name               — Full pod name
+//     k8s.pod.uid                — Pod UID
+//     k8s.deployment.name        — Deployment name
+//     k8s.node.name              — Node name
+//
+//   Cloud:
+//     cloud.provider             — "aws", "gcp", "azure"
+//     cloud.region               — Cloud region
+//     cloud.account.id           — Cloud account / project ID
+//     cloud.platform             — "aws_ec2", "gcp_gke", "azure_aks", etc.
+//     cloud.availability_zone    — AZ / zone name
+//
+// Service identity for multi-service batches (blunder 5 fix):
+//   resource.service.name is the emitting agent's identity.
+//   Per-event `service_id` is always authoritative for service registration.
+//   For k8s_operator agents sending infrastructure-domain kinds, per-event
+//   `service_id` is required (drop reason: SCHEMA_VIOLATION if absent).
+// ---------------------------------------------------------------------------
+message Resource {
+  // Flat string map of OTel semantic convention key-value pairs.
+  // Keys are dot-notation strings; values are strings only.
+  map<string, string> attributes = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Series block — deduplication metadata.
+//
+// Blunder 3 fix: occurred_at = series.first_at (when the problem started).
+//   series.last_at is display metadata (most recent occurrence).
+//
+// Required when a single event object represents multiple occurrences
+// (K8s event deduplication, cloud event batching).
+//
+// Validation:
+//   count < 2 → SCHEMA_VIOLATION
+//   first_at != event.occurred_at → SCHEMA_VIOLATION
+//   last_at < first_at → SCHEMA_VIOLATION
+// ---------------------------------------------------------------------------
+message Series {
+  uint32 count    = 1;  // Total number of occurrences. Minimum 2 when series is present.
+  int64  first_at = 2;  // Unix nanoseconds of the first occurrence. Must equal occurred_at.
+  int64  last_at  = 3;  // Unix nanoseconds of the most recent occurrence. >= first_at.
+}
+
+// ---------------------------------------------------------------------------
+// Retry detection metadata attached to outbound events.
+// Carried in Detail.retry (FULL capture mode only).
+// ---------------------------------------------------------------------------
+message RetryDetail {
+  optional bool       explicit_observed = 1;  // Whether an explicit retry was detected
+  RetryKeyQuality     key_quality       = 2;
+  string              edge_key          = 3;
+  string              operation_key     = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Downstream service identity for outbound events.
+// Carried in Detail.downstream (FULL capture mode only).
+//
+// Privacy note: edge_key contains the raw target hostname (e.g.,
+// "payments.internal"). Transmitted to the Incidentary backend when
+// detail capture is enabled. Configure header allowlists appropriately.
+// ---------------------------------------------------------------------------
+message DownstreamDetail {
+  string          edge_key       = 1;  // Raw target hostname (e.g., "payments.internal")
+  string          service        = 2;  // Resolved service name (if known)
+  string          operation_name = 3;  // Operation name on the downstream service
+  RetryKeyQuality key_quality    = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Richer operational context attached in FULL capture mode.
+//
+// Present only when capture_mode is FULL. Omitted in SKELETON mode.
+// Structure is unchanged from v1. See spec section 9.1 for field semantics.
+// ---------------------------------------------------------------------------
+message Detail {
+  string                   method                      = 1;   // HTTP method (GET, POST, etc.)
+  string                   route_key                   = 2;   // Resolved route key
+  string                   route_template              = 3;   // URL route template (e.g., /orders/:id)
+  int64                    request_bytes               = 4;   // Request body size in bytes
+  int64                    response_bytes              = 5;   // Response body size in bytes
+  map<string, string>      request_headers             = 6;   // Allowlisted request headers
+  map<string, string>      response_headers            = 7;   // Allowlisted response headers
+  RetryDetail              retry                       = 8;   // Retry detection metadata
+  DownstreamDetail         downstream                  = 9;   // Downstream service identity
+  LocalErrorClassification local_error_classification  = 10;  // "none", "timeout", or "cancelled"
+  string                   payload_snippet             = 11;  // Truncated/redacted excerpt (max 4,096 chars)
+}
+
+// ---------------------------------------------------------------------------
+// Universal event envelope — the minimal unit of capture in v2.
+//
+// Every event in the `events` array, regardless of kind domain, carries this
+// envelope. Field requirements vary by kind domain:
+//
+//   Application domain (HTTP_SERVER, HTTP_CLIENT, DB_QUERY, DB_CONNECT,
+//                       QUEUE_PUBLISH, QUEUE_CONSUME, RPC_SERVER, RPC_CLIENT,
+//                       JOB, INTERNAL):
+//     trace_id     — Required
+//     status_code  — Required
+//     duration_ns  — Required
+//     parent_id    — Optional (absent = trace root)
+//     span_id      — Optional (W3C interop)
+//
+//   Infrastructure domain (K8S_*, CLOUD_*):
+//     trace_id, parent_id, span_id — Not used. Absent.
+//     service_id — Required for k8s_operator agents (blunder 5 fix).
+//
+//   Deployment domain (DEPLOY_*):
+//     trace_id, parent_id, span_id — Not used.
+//
+//   Incident domain (INCIDENT_*):
+//     trace_id, parent_id, span_id — Not used.
+//
+//   Custom (CUSTOM):
+//     type — Required. Reverse-DNS notation: "com.mycompany.event.name".
+//     trace_id, parent_id, span_id — Not used.
+//
+// Blunder 2 fix: trace_id validation is post-routing. The server first
+//   determines the kind domain, then validates required fields. An
+//   application-domain event missing trace_id is dropped with SCHEMA_VIOLATION.
+// ---------------------------------------------------------------------------
+message Event {
+  // Unique identifier for this event (UUID v4). Used for deduplication on
+  // retry. Replaces v1 ce_id.
+  string id = 1;
+
+  // Operation kind. Required. See CeKind enum.
+  // JSON: "HTTP_SERVER", "K8S_POD_CRASH", etc.
+  CeKind kind = 2;
+
+  // CloudEvents-compatible type string. Required when kind is CUSTOM.
+  // Must be absent or empty for all non-CUSTOM kinds (SCHEMA_VIOLATION otherwise).
+  // Format: reverse-DNS notation — "com.mycompany.feature_flag.toggled".
+  // Max 256 characters.
+  string type = 3;
+
+  // Severity level. Required.
+  // For HTTP operations, derived from status_code when absent.
+  Severity severity = 4;
+
+  // When the event occurred, in Unix nanoseconds. Required. Must be > 0.
+  // Replaces v1 wall_ts_ns.
+  // For series events, this is the first occurrence timestamp (blunder 3 fix).
+  // Must equal series.first_at when series is present.
+  int64 occurred_at = 5;
+
+  // The service this event is about. Conditionally required.
+  // For k8s_operator agents on infrastructure-domain kinds: required.
+  // For sdk agents: defaults to resource.service.name when absent.
+  // Per-event service_id is always authoritative (blunder 5 fix).
+  string service_id = 6;
+
+  // Trace this event belongs to (UUID v4). Conditionally required.
+  // Required for application-domain kinds.
+  // Absent for infrastructure, deployment, incident, and custom kinds.
+  // Blunder 2 fix: validated post-routing, not pre-routing.
+  string trace_id = 7;
+
+  // The event that caused this one (UUID v4). Conditionally present.
+  // Present only for application-domain kinds. Null or absent = trace root.
+  // This is the ONLY source of causal edges — no server-side inference.
+  // Replaces v1 parent_ce_id.
+  optional string parent_id = 8;
+
+  // W3C Trace Context / OTel span ID (8-byte hex string).
+  // Present for application-domain kinds when W3C interop is needed. Optional.
+  string span_id = 9;
+
+  // Refined semantic label within a kind. Optional.
+  // Derived from kind when absent. Must be compatible with parent kind.
+  // JSON: lowercase snake_case — "http_server", "webhook_in", etc.
+  EventType event_type = 10;
+
+  // HTTP status code or equivalent. Conditionally required for application-domain kinds.
+  // For non-HTTP operations, see spec section 12 for conventions:
+  //   DB, Queue, Job, Internal: 200 (success), 500 (error), 0 (unknown)
+  //   RPC: gRPC status × 100 (e.g., gRPC UNAVAILABLE=14 → 1400)
+  int32 status_code = 11;
+
+  // How long the operation took, in nanoseconds. Conditionally required for
+  // application-domain kinds.
+  int64 duration_ns = 12;
+
+  // Deduplication metadata for repeated events (K8s, cloud providers).
+  // Blunder 3 fix: first_at must equal occurred_at. last_at is display metadata.
+  // Null for single-occurrence events.
+  Series series = 13;
+
+  // Per-kind structured metadata. Keys use OTel semantic convention dot-notation.
+  // Values must be strings, numbers, or booleans (nested objects and arrays dropped).
+  // Maximum 64 keys. String values truncated to 2,048 characters.
+  // JSON: plain object. Proto: google.protobuf.Struct for type fidelity.
+  google.protobuf.Struct attributes = 14;
+
+  // Rich operational context. Present only when capture_mode is FULL.
+  // Omitted in SKELETON mode. Structure unchanged from v1.
+  Detail detail = 15;
+
+  // SDK diagnostic: whether this event was in the ring buffer before an alert
+  // was raised (pre-arm buffer).
+  optional bool captured_before_alert = 16;
+
+  // SDK diagnostic: ordering sequence from the SDK ring buffer.
+  optional int64 ring_buffer_seq = 17;
+}
+
+// ---------------------------------------------------------------------------
+// Batch ingest payload — the top-level message sent to:
+//   POST /api/v2/ingest
+//   Content-Type: application/json
+//   Authorization: Bearer <api_key>
+//   X-Incidentary-Agent-Version: <semver>
+//
+// Design contract (section 0 of spec):
+//   This is a pure transport contract. No field encodes a storage backend,
+//   ClickHouse table name, retention tier, or pipeline name. Senders describe
+//   events; the server decides where they go.
+// ---------------------------------------------------------------------------
+message IngestBatch {
+  // Always "2" for wire format v2. Server returns HTTP 422 on any other value.
+  // Replaces v1 schema_version.
+  string specversion = 1;
+
+  // Source context, constant for all events in this batch.
+  // OTel-aligned flat string map. See Resource message and spec section 5.
+  Resource resource = 2;
+
+  // Agent identity — who is sending this batch.
+  // workspace_id must match the authenticated token. See Agent message.
+  Agent agent = 3;
+
+  // Data fidelity declaration (blunder 1 fix).
+  // SKELETON = timing + status + causal structure only.
+  // FULL = complete operational context including detail blocks.
+  // This describes what the SDK captured, not where the server stores it.
+  CaptureMode capture_mode = 4;
+
+  // Unix nanosecond timestamp when this batch was assembled. Must be > 0.
+  int64 flushed_at = 5;
+
+  // Reserved for schema registry. Ignored by the server in v2.
+  // Future: link to xRegistry schema entry when registry is available.
+  optional string schema_url = 6;
+
+  // The events in this batch. Must be non-empty. Maximum 10,000 events.
+  repeated Event events = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Ingest response (HTTP 200).
+//
+// drop_reasons uses string keys drawn from the DropReason enum values
+// (without prefix) rather than integer keys, to allow human-readable
+// diagnostic logging without enum lookup.
+//
+//   "drop_reasons": { "INVALID_TIMESTAMP": 1, "SCHEMA_VIOLATION": 2 }
+//
+// SDK contract: do not branch on drop_reasons values for correctness-critical
+// behavior. Log a warning when dropped > 0.
+// ---------------------------------------------------------------------------
+message IngestResponse {
+  // Number of events successfully ingested.
+  uint32 accepted = 1;
+
+  // Number of events rejected.
+  uint32 dropped = 2;
+
+  // Per-reason drop counts. Keys are DropReason string values.
+  // Present only when dropped > 0.
+  map<string, uint32> drop_reasons = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Version negotiation error (HTTP 426 Upgrade Required).
+//
+// Returned when the agent version in X-Incidentary-Agent-Version is below
+// the minimum supported version for its agent type. Version gating is
+// configured server-side per agent type.
+// ---------------------------------------------------------------------------
+message VersionError {
+  string code            = 1;  // "AGENT_VERSION_TOO_OLD"
+  string message         = 2;  // Human-readable upgrade message with upgrade URL
+  string minimum_version = 3;  // Minimum supported version (semver) for this agent type
+  string current_version = 4;  // Version the agent reported
+}
+
+// ---------------------------------------------------------------------------
+// Batch-level error response (HTTP 422).
+//
+// Returned when the batch envelope itself is invalid (not per-event drops).
+// Per-event drops are reported in IngestResponse.drop_reasons.
+// ---------------------------------------------------------------------------
+message BatchError {
+  string error   = 1;  // Error code: "UNSUPPORTED_VERSION", "WORKSPACE_MISMATCH", etc.
+  string message = 2;  // Human-readable description
+}
