@@ -82,8 +82,8 @@ These headers are forwarded on every outbound HTTP call between instrumented ser
 
 | Header | Type | Required | Purpose |
 |---|---|---|---|
-| `x-incidentary-trace-id` | UUID v4 string | Yes | Groups all events in a distributed trace. Every service in a single request chain shares this value. |
-| `x-incidentary-parent-ce` | UUID v4 string | No | Names the specific event in the calling service that triggered this call. Required for causal linkage. If absent, the receiving service's events appear as a separate root in the graph. |
+| `x-incidentary-trace-id` | UUID string | Yes | Groups all events in a distributed trace. Every service in a single request chain shares this value. See section 7.1 (Event IDs) for UUID version guidance. |
+| `x-incidentary-parent-ce` | UUID string | No | Names the specific event in the calling service that triggered this call. Required for causal linkage. If absent, the receiving service's events appear as a separate root in the graph. |
 | `traceparent` | W3C Trace Context | No | Accepted and correlated when present. Enables interop with OpenTelemetry collectors and W3C-compatible tracers. |
 | `tracestate` | W3C Trace Context | No | Accepted and stored alongside `traceparent` when present. |
 
@@ -261,16 +261,32 @@ Every event in the `events` array, regardless of kind domain, carries this envel
 
 ### 7.1 Universal event fields
 
+**Event IDs.** Every `id`, `trace_id`, and `parent_id` MUST be a valid
+UUID per [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562). SDKs SHOULD
+generate **UUIDv7**; servers accept UUIDv1, v4, and v7 transparently since
+the binary representation is identical across versions. Servers MUST NOT
+reject events based on UUID version.
+
+Generating v7 yields time-ordered IDs, which materially improves
+ClickHouse sort-key locality on hot ingest paths and reduces merge
+pressure. All first-party Incidentary SDKs at release ≥ 2.1 generate v7.
+Custom ingest clients SHOULD generate v7 unless there is a concrete
+reason to use v4.
+
+This guidance does **not** bump the wire format version. The wire format
+version remains `2`, and both v4-producing and v7-producing clients
+interoperate with any server running wire format v2.
+
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `id` | UUID v4 string | Yes | Unique identifier for this event. Used for deduplication on retry. Replaces v1 `ce_id`. |
+| `id` | UUID string | Yes | Unique identifier for this event. Used for deduplication on retry. Replaces v1 `ce_id`. |
 | `kind` | string | Yes | Operation kind. See section 8. |
 | `type` | string or null | Conditional | CloudEvents-compatible type string. Required when `kind` is `CUSTOM`, absent or null otherwise. See section 8.2. |
 | `severity` | string | Yes | Severity level. See section 7.2. |
 | `occurred_at` | int64 | Yes | When the event occurred, in Unix nanoseconds. Must be `> 0`. Replaces v1 `wall_ts_ns`. For `series` events, this is the first occurrence (see section 11). |
 | `service_id` | string | Yes (conditional) | The service this event is about. Required for `k8s_operator` agents on infrastructure-domain kinds. For `sdk` agents, defaults to `resource.service.name` when absent. See section 5.2. |
-| `trace_id` | UUID v4 string | Conditional | Required for application-domain kinds. Absent for all other kind domains. See section 7.3. |
-| `parent_id` | UUID v4 string or null | Conditional | The event that caused this one. Present only for application-domain kinds. Null or absent = trace root. Replaces v1 `parent_ce_id`. |
+| `trace_id` | UUID string | Conditional | Required for application-domain kinds. Absent for all other kind domains. See section 7.3. |
+| `parent_id` | UUID string or null | Conditional | The event that caused this one. Present only for application-domain kinds. Null or absent = trace root. Replaces v1 `parent_ce_id`. |
 | `span_id` | 8-byte hex string | Conditional | W3C Trace Context / OTel span ID. Present for application-domain kinds when W3C interop is needed. Optional. |
 | `event_type` | string | No | Refined semantic label within a kind. See section 10. Derived from `kind` when absent. |
 | `status_code` | int32 | Conditional | Required for application-domain kinds. See section 12 for non-HTTP conventions. |
