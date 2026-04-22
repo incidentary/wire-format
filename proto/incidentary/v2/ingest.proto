@@ -27,8 +27,8 @@ import "google/protobuf/struct.proto";
 // SDKs must forward these on every outbound HTTP call between instrumented
 // services:
 //
-//   x-incidentary-trace-id   — UUID (RFC 9562; SDKs SHOULD generate v7), groups all events in a trace
-//   x-incidentary-parent-ce  — UUID (RFC 9562; SDKs SHOULD generate v7), names the causal parent event
+//   x-incidentary-trace-id   — UUID (RFC 9562; SDKs SHOULD generate v4), groups all events in a trace
+//   x-incidentary-parent-ce  — UUID (RFC 9562; SDKs SHOULD generate v4), names the causal parent event
 //
 // W3C Trace Context headers are also accepted for OTel interop:
 //
@@ -488,10 +488,13 @@ message Event {
   // Unique identifier for this event (UUID per RFC 9562). Used for
   // deduplication on retry. Replaces v1 ce_id.
   //
-  // SDKs SHOULD generate UUIDv7 (time-ordered) — the server accepts v1,
-  // v4, and v7 transparently. This is a producer-side guidance, not a
-  // wire-format change; v4-producing and v7-producing clients interop
-  // with any server on wire format v2.
+  // SDKs SHOULD generate UUIDv4 — 122 bits of CSPRNG random with no
+  // recoverable timestamp. The server accepts v1, v4, and v7
+  // transparently; the 128-bit binary representation is identical
+  // across versions. This is a producer-side guidance, not a
+  // wire-format change; mixed-version traffic interoperates with any
+  // server on wire format v2. See spec/wire-format-v2.md §7.1 for the
+  // full rationale.
   string id = 1;
 
   // Operation kind. Required. See CeKind enum.
@@ -525,7 +528,7 @@ message Event {
   // Absent for infrastructure, deployment, incident, and custom kinds.
   // Blunder 2 fix: validated post-routing, not pre-routing.
   //
-  // SDKs SHOULD generate UUIDv7; see `id` above.
+  // SDKs SHOULD generate UUIDv4; see `id` above.
   string trace_id = 7;
 
   // The event that caused this one (UUID per RFC 9562). Conditionally
@@ -533,7 +536,7 @@ message Event {
   // trace root. This is the ONLY source of causal edges — no server-side
   // inference. Replaces v1 parent_ce_id.
   //
-  // SDKs SHOULD generate UUIDv7; see `id` above.
+  // SDKs SHOULD generate UUIDv4; see `id` above.
   optional string parent_id = 8;
 
   // W3C Trace Context / OTel span ID (8-byte hex string).
