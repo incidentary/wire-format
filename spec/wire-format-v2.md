@@ -263,30 +263,42 @@ Every event in the `events` array, regardless of kind domain, carries this envel
 
 **Event IDs.** Every `id`, `trace_id`, and `parent_id` MUST be a valid
 UUID per [RFC 9562](https://www.rfc-editor.org/rfc/rfc9562). SDKs SHOULD
-generate **UUIDv7**; servers accept UUIDv1, v4, and v7 transparently since
-the binary representation is identical across versions. Servers MUST NOT
-reject events based on UUID version.
+generate **UUIDv4**; servers accept UUIDv1, v4, and v7 transparently
+since the binary representation is identical across versions. Servers
+MUST NOT reject events based on UUID version.
 
-Generating v7 yields time-ordered IDs, which materially improves
-ClickHouse sort-key locality on hot ingest paths and reduces merge
-pressure. All first-party Incidentary SDKs at release ≥ 2.1 generate v7.
-Custom ingest clients SHOULD generate v7 unless there is a concrete
-reason to use v4.
+UUIDv4 is the recommended version for every identifier an SDK mints —
+`id`, `trace_id`, `parent_id`, batch identifiers, and any externally
+visible token (invite codes, share-URL slugs, CSRF nonces, OAuth
+state, password-reset tokens). v4 has two concrete properties that
+justify the unified recommendation:
 
-**Exception — externally visible tokens.** The v7-recommendation above
-applies only to **ingest event IDs** (`id`, `trace_id`, `parent_id`),
-which are internal identifiers handled server-to-server. For
-externally visible tokens — invite codes, share-URL slugs, CSRF
-nonces, OAuth state, password-reset tokens — clients SHOULD generate
-**UUIDv4**. UUIDv7's 48-bit millisecond prefix is a side-channel that
-leaks the token's creation time to any recipient, which is
-unacceptable for values crossing a trust boundary. Storage is
-unaffected: `uuid` columns accept either version with no schema
-change.
+1. **No recoverable timestamp.** v4 is 122 bits of CSPRNG random, with
+   no embedded creation time. UUIDv7's 48-bit millisecond prefix is a
+   side channel that leaks the creation moment to any recipient —
+   unacceptable for values that may cross a trust boundary.
+2. **No loss of storage locality.** The Incidentary server schema
+   already carries time locality in an explicit `i64` nanosecond
+   column (`wall_ts_ns` / `occurred_at`) that sits *before* the UUID
+   in every ClickHouse sort key. ClickHouse additionally compares
+   UUIDs second-half-first for historical reasons, so UUIDv7's
+   timestamp prefix contributes nothing to sparse-index ordering or
+   pruning in any case.
 
-This guidance does **not** bump the wire format version. The wire format
-version remains `2`, and both v4-producing and v7-producing clients
-interoperate with any server running wire format v2.
+Earlier drafts of this spec (pre-2026-04-22) recommended UUIDv7 on
+the grounds that time-ordered IDs would improve ClickHouse ingest
+locality. That reasoning was wrong for our schema; see the
+Incidentary server `docs/plans/2026-04-19-irresistibility-pillars.md`
+"Reversal (2026-04-22)" addendum for the full analysis.
+
+Custom ingest clients MAY continue to send UUIDv1 or UUIDv7 — the
+server does not reject on version — but UUIDv4 is the
+forward-looking recommendation and is what all first-party
+Incidentary SDKs generate as of release ≥ 2.1.
+
+This guidance does **not** bump the wire format version. The wire
+format version remains `2`; mixed-version traffic interoperates
+cleanly.
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
