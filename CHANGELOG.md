@@ -29,6 +29,14 @@ The format is loosely inspired by
   `Event.id`, `trace_id`, `parent_id` and the propagation-header
   preamble.
 
+- **Externally visible tokens carve-out.** The v7-recommendation above
+  applies only to ingest event IDs (server-to-server). For externally
+  visible tokens (invite codes, share-URL slugs, CSRF nonces, OAuth
+  state, password-reset tokens), clients SHOULD generate **UUIDv4** to
+  avoid leaking the token's creation time through the 48-bit millisecond
+  prefix that v7 carries. Storage is unaffected — `uuid` columns accept
+  either version. Added to `spec/wire-format-v2.md` §7.1.
+
 ## v2 — initial release
 
 - Universal ingest protocol covering SDK, K8s operator, CI/CD webhook,

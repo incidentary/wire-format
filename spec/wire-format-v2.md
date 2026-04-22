@@ -273,6 +273,17 @@ pressure. All first-party Incidentary SDKs at release ≥ 2.1 generate v7.
 Custom ingest clients SHOULD generate v7 unless there is a concrete
 reason to use v4.
 
+**Exception — externally visible tokens.** The v7-recommendation above
+applies only to **ingest event IDs** (`id`, `trace_id`, `parent_id`),
+which are internal identifiers handled server-to-server. For
+externally visible tokens — invite codes, share-URL slugs, CSRF
+nonces, OAuth state, password-reset tokens — clients SHOULD generate
+**UUIDv4**. UUIDv7's 48-bit millisecond prefix is a side-channel that
+leaks the token's creation time to any recipient, which is
+unacceptable for values crossing a trust boundary. Storage is
+unaffected: `uuid` columns accept either version with no schema
+change.
+
 This guidance does **not** bump the wire format version. The wire format
 version remains `2`, and both v4-producing and v7-producing clients
 interoperate with any server running wire format v2.
