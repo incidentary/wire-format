@@ -4,6 +4,15 @@ modules:
 lint:
   use:
     - STANDARD
+  # ENUM_VALUE_PREFIX requires every enum value to be prefixed with the
+  # full enum type name. `LocalErrorClassification` would force
+  # `LOCAL_ERROR_CLASSIFICATION_*` constants — a rename that breaks the
+  # generated code in every published SDK (Node, Go, Python, .NET) for
+  # no behavioral benefit, since the JSON wire mapping is defined
+  # explicitly in the enum's doc comment. The shorter `LOCAL_ERROR_*`
+  # names are kept intentionally.
+  except:
+    - ENUM_VALUE_PREFIX
 breaking:
   use:
     - FILE
