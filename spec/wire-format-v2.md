@@ -287,9 +287,10 @@ justify the unified recommendation:
 
 Earlier drafts of this spec (pre-2026-04-22) recommended UUIDv7 on
 the grounds that time-ordered IDs would improve ClickHouse ingest
-locality. That reasoning was wrong for our schema; see the
-Incidentary server `docs/plans/2026-04-19-irresistibility-pillars.md`
-"Reversal (2026-04-22)" addendum for the full analysis.
+locality. That reasoning was wrong for our schema: ClickHouse stores
+the sort key on the second half of the UUID and uses an explicit
+`i64` timestamp column for ordering, so a time-prefixed UUID
+contributes nothing to ingest locality.
 
 Custom ingest clients MAY continue to send UUIDv1 or UUIDv7 — the
 server does not reject on version — but UUIDv4 is the
